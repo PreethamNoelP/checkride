@@ -385,7 +385,7 @@ code execution. Design details are in
 
 | | |
 |---|---|
-| **Tests** | 1,285 automated tests on Linux, Windows and macOS, Python 3.11–3.13, plus strict type checking, linting, the accuracy benchmark and a build-and-install check of the published package, on every change |
+| **Tests** | 1,312 automated tests on Linux, Windows and macOS, Python 3.11–3.13, plus strict type checking, linting, the accuracy benchmark and a build-and-install check of the published package, on every change |
 | **Accuracy** | A labelled benchmark with published precision and recall, including the cases it gets wrong: [How accurate it is](#how-accurate-it-is) |
 | **License** | [Apache-2.0](https://github.com/PreethamNoelP/checkride/blob/main/LICENSE) |
 | **Changelog** | [CHANGELOG.md](https://github.com/PreethamNoelP/checkride/blob/main/CHANGELOG.md): changes that can alter a score or verdict are called out explicitly |
