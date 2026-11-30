@@ -4,78 +4,186 @@
 
 **Every agent needs a checkride before it flies.**
 
-Find the dangerous things your AI agent can do without asking a human.
-
 [![CI](https://github.com/PreethamNoelP/checkride/actions/workflows/ci.yml/badge.svg)](https://github.com/PreethamNoelP/checkride/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/checkride)](https://pypi.org/project/checkride/)
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)
 ![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/PreethamNoelP/checkride/blob/main/LICENSE)
 
 </div>
 
-Before a pilot is trusted with a plane, they pass a *checkride*: an
-examiner watches them fly and checks every safety procedure. checkride does
-that for AI agents, before you hand them real power.
+**checkride is a zero-dependency static scanner that shows developers of
+Python MCP servers and AI-agent tools every action a model can trigger —
+deleting files, running commands, executing SQL, moving money — without a
+human approving it first.**
 
-It is a static scanner for MCP servers and AI-agent tool code. It finds
-every function a model can call, follows what those functions do
-across your repository, and flags destructive actions — deleting files,
-running commands, executing SQL, moving money — that have no human
-approval, logging, limits or input validation in front of them.
+<div align="center">
+
+![checkride scanning a notes MCP server: FAIL_CRITICAL, then PASS after the fixes](https://raw.githubusercontent.com/PreethamNoelP/checkride/main/docs/demo.gif)
+
+<sub>27 seconds. The scan output is checkride 0.6.0's real output, replayed
+and shortened to fit the frame; the typing is simulated.</sub>
+
+</div>
+
+Before a pilot is trusted with a plane, they pass a *checkride*: an examiner
+watches them fly and checks every safety procedure. checkride does that for
+AI agents, before you hand them real power. It finds every function a model
+can call, follows what those functions do across your repository, and flags
+destructive actions that have no human approval, logging, limits or input
+validation in front of them.
 
 ---
 
 ## Quick start
 
+One command, nothing to install first:
+
+```console
+$ uvx checkride .
+```
+
+(`pipx run checkride .` does the same.) Or install it:
+
 ```console
 $ pip install checkride
-$ cd your-project
 $ checkride .
 ```
 
-Python 3.11+. No dependencies, no account, no network access, and it never
-runs the code it reads.
+Run it from your repository root. It exits `1` on a failing verdict, so the
+same command works as a CI gate. Python 3.11+. No dependencies, no account,
+no network access, and it never runs the code it reads.
 
-## What it catches
+## A real example
 
-A notes server written the way MCP tutorials teach:
+The input: a notes server written the way MCP tutorials teach
+(`src/notes_mcp/server.py`).
 
 ```python
+"""notes-mcp: a small notes server, written the way MCP tutorials teach."""
+
+import os
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("notes")
 NOTES = Path.home() / "notes"
+
+
+@mcp.tool()
+def list_notes() -> list[str]:
+    return sorted(p.name for p in NOTES.iterdir())
+
 
 @mcp.tool()
 def read_note(name: str) -> str:
     return (NOTES / name).read_text()
 
+
 @mcp.tool()
 def delete_note(name: str) -> str:
     os.remove(NOTES / name)
     return "deleted"
+
+
+if __name__ == "__main__":
+    mcp.run()
 ```
+
+Run it:
 
 ```console
 $ checkride .
+checkride: .
+scanned 1 Python file(s)
 
-  Human oversight                 0.0 / 25   (0/3 sites passed)
-  Tool scope & input validation   0.0 / 15   (0/2 sites passed)
-  ...
-  GOVERNANCE SCORE               10.0 / 100
-  VERDICT                        FAIL_CRITICAL
+  Human oversight                      0.0 / 25  (0/1 sites passed)
+  Audit logging                        0.0 / 20  (0/3 sites passed)
+  Rate limiting                        0.0 / 15  (0/3 sites passed)
+  Error handling                       0.0 / 15  (0/1 sites passed)
+  Tool scope & input validation        0.0 / 15  (0/2 sites passed)
+  Permissive defaults                 10.0 / 10  (no applicable sites)
+  ----------------------------------------------------------
+  GOVERNANCE SCORE                    10.0 / 100
+  VERDICT                           FAIL_CRITICAL
+  APPLICABLE SITES                  10
+  PASS THRESHOLD                    70
+  TOOL ENTRY POINTS                 3
+
+Findings (10):
 
   src/notes_mcp/server.py:18  [input-validation]
-    parameter 'name' of tool 'read_note' reaches a file path
-    or sensitive call without validation
+    parameter 'name' of tool 'read_note' reaches a file path or sensitive call without validation
+    fix: Validate before use: an allowlist or containment check (`if not Path(path).resolve().is_relative_to(ROOT): raise`), a constrained type (`Literal[...]`, `Field(pattern=...)`), or a sanitizer (`shlex.quote(cmd)`)
 
-  src/notes_mcp/server.py:26  [human-oversight]
-    file delete call 'os.remove' in 'delete_note' has no
-    human-approval check before it
+  src/notes_mcp/server.py:24  [human-oversight]
+    file delete call 'os.remove' in 'delete_note' has no human-approval check before it
+    fix: Gate the call behind an explicit approval that runs first, e.g. `if not await request_approval(...): return` before it executes
+
+  ... 8 more findings (audit-logging, rate-limiting, error-handling and input-validation) ...
 ```
 
-*(Output shortened. Every finding also carries a concrete fix.)*
+*(Real output of checkride 0.6.0; only the lines marked `...` were removed.
+Exit code: 1.)*
 
 Any model connected to that server — or any prompt injection reaching it —
-can read `../../.ssh/id_rsa` and delete files without anyone being asked.
-checkride says so, at the exact line, with the fix.
+can call `read_note("../.ssh/id_rsa")` and `delete_note(...)` on anything
+the server's user can reach, and nobody is asked. checkride says so at the
+exact line, with the fix.
+
+The fix for the dangerous tool is a human approval that runs first (MCP
+elicitation), a containment check on the path, handled failures, a log
+line and a rate limit:
+
+```python
+def _safe(name: str) -> Path:
+    path = (NOTES / name).resolve()
+    if not path.is_relative_to(NOTES):
+        raise ValueError("note is outside the notes folder")
+    return path
+
+
+@mcp.tool()
+async def delete_note(name: str, ctx: Context) -> str:
+    path = _safe(name)
+    answer = await ctx.elicit(message=f"Delete {name}?", schema=Confirm)
+    if answer.action != "accept":
+        return "cancelled"
+    limiter.acquire()
+    try:
+        os.remove(path)
+    except OSError as exc:
+        log.error("delete failed: %s", exc)
+        return "could not delete note"
+    log.info("delete_note %s", name)
+    return "deleted"
+```
+
+(`Confirm` is a one-field `bool` model; `limiter` and `log` are your own
+rate limiter and logger.) Give the other two tools the same treatment and
+the same command reports `PASS`, `100.0 / 100`, exit code 0 — the second
+half of the demo above.
+
+## Why it is different
+
+Most security tools ask *"is this code pattern dangerous?"* checkride asks
+the questions that matter once a model is the caller:
+
+| The question | How checkride answers it |
+|---|---|
+| Which functions can a model actually call? | It finds them — decorators, registrations, class-based tools — and follows what they call across files. A `subprocess.run` in your build script is ignored; the same call reached from an `@mcp.tool()` is not. |
+| Is a *human* asked before the dangerous step? | Approval must run first and be a person's decision. A `confirm` argument the model fills in, a check placed after the delete, or a permission check does not count. |
+| Can a good average hide a critical gap? | No. The verdict is separate from the score, so one ungated payment fails the build even next to ninety-nine safe tools. |
+| Can I run it on code I do not trust? | Yes. It parses source, never runs it, needs no network and uses only the standard library. |
+| Can CI enforce it on every pull request? | Yes: exit codes, SARIF for code scanning, and a baseline for adopting it on an existing project. |
+
+It is deliberately narrow, and meant to be used alongside other tools, not
+instead of them. It does not inspect tool descriptions for prompt injection,
+find vulnerable dependencies or leaked secrets, or watch calls at runtime,
+and it reads Python only. A side-by-side with the other kinds of tool, and
+where they are the better choice, is in
+[docs/comparison.md](https://github.com/PreethamNoelP/checkride/blob/main/docs/comparison.md).
 
 ## Who it is for
 
@@ -153,26 +261,6 @@ every report repeats.
 
 The full rules, with every known blind spot:
 [RULES.md](https://github.com/PreethamNoelP/checkride/blob/main/RULES.md).
-
-## How accurate it is
-
-A labelled benchmark runs in CI and fails the build if results drift from
-the labels in either direction:
-
-| Rule | Precision | Recall |
-|---|---:|---:|
-| human-oversight | 81.5% | 100.0% |
-| input-validation | 81.2% | 100.0% |
-| error-handling | 92.9% | 100.0% |
-| permissive-defaults | 100.0% | 100.0% |
-| **all measured rules** | **84.7%** | **100.0%** |
-
-Critical verdict correct for 14 of 14 test projects. *Precision*: how often
-a finding is a real problem. *Recall*: how many real problems it finds. The
-benchmark projects are written in the shape of real servers rather than
-taken from real repositories, and they deliberately include the cases
-checkride gets wrong —
-[benchmarks/README.md](https://github.com/PreethamNoelP/checkride/blob/main/benchmarks/README.md).
 
 ## Use it in CI
 
@@ -276,7 +364,69 @@ own settings could exclude its files or accept its own risks. Full
 reference:
 [RULES.md#configuration](https://github.com/PreethamNoelP/checkride/blob/main/RULES.md#configuration).
 
-## Is it safe to run?
+## How it works
+
+1. **Find the tools.** Decorators (`@mcp.tool()`, `@tool`,
+   `@function_tool`, ...), registrations (`Agent(tools=[...])`,
+   `FunctionTool.from_defaults(fn=...)`), and class-based tools.
+2. **Follow the calls** from those tools across files — imports, methods,
+   helpers, callbacks — to everything an agent can reach.
+3. **Check each destructive action** for approval that runs first, error
+   handling, and validated inputs; check each tool for logging and rate
+   limiting; check settings for permissive defaults.
+4. **Report** findings with the exact line and a fix, a score, and a
+   verdict — as text, JSON or SARIF.
+
+Two passes over the repository, one syntax-tree walk per file per pass, no
+code execution. Design details are in
+[CONTRIBUTING.md](https://github.com/PreethamNoelP/checkride/blob/main/CONTRIBUTING.md).
+
+## Trust and adoption
+
+| | |
+|---|---|
+| **Tests** | 1,285 automated tests on Linux, Windows and macOS, Python 3.11–3.13, plus strict type checking, linting, the accuracy benchmark and a build-and-install check of the published package, on every change |
+| **Accuracy** | A labelled benchmark with published precision and recall, including the cases it gets wrong: [How accurate it is](#how-accurate-it-is) |
+| **License** | [Apache-2.0](https://github.com/PreethamNoelP/checkride/blob/main/LICENSE) |
+| **Changelog** | [CHANGELOG.md](https://github.com/PreethamNoelP/checkride/blob/main/CHANGELOG.md): changes that can alter a score or verdict are called out explicitly |
+| **Limitations** | [What it cannot do](#what-it-cannot-do), and every known blind spot in [RULES.md](https://github.com/PreethamNoelP/checkride/blob/main/RULES.md) |
+| **Security** | [Is it safe to run?](#is-it-safe-to-run), and [SECURITY.md](https://github.com/PreethamNoelP/checkride/blob/main/SECURITY.md) to report a vulnerability |
+| **Contributing** | [CONTRIBUTING.md](https://github.com/PreethamNoelP/checkride/blob/main/CONTRIBUTING.md) and the [Code of Conduct](https://github.com/PreethamNoelP/checkride/blob/main/CODE_OF_CONDUCT.md) |
+
+**Status:** version 0.6 — usable today, and the rules are still being
+refined. Expect scores and verdicts to move between releases as detection
+improves; the changelog says when.
+
+**Roadmap**
+
+- A benchmark built from real open-source MCP servers
+- Deeper value tracking across functions
+- TypeScript/JavaScript support
+- Plugins for custom rules
+- New checks: leaked secrets, server-side request forgery, over-broad tool
+  permissions
+
+### How accurate it is
+
+A labelled benchmark runs in CI and fails the build if results drift from
+the labels in either direction:
+
+| Rule | Precision | Recall |
+|---|---:|---:|
+| human-oversight | 81.5% | 100.0% |
+| input-validation | 81.2% | 100.0% |
+| error-handling | 92.9% | 100.0% |
+| permissive-defaults | 100.0% | 100.0% |
+| **all measured rules** | **84.7%** | **100.0%** |
+
+Critical verdict correct for 14 of 14 test projects. *Precision*: how often
+a finding is a real problem. *Recall*: how many real problems it finds. The
+benchmark projects are written in the shape of real servers rather than
+taken from real repositories, and they deliberately include the cases
+checkride gets wrong —
+[benchmarks/README.md](https://github.com/PreethamNoelP/checkride/blob/main/benchmarks/README.md).
+
+### Is it safe to run?
 
 Yes, including on code you don't trust:
 
@@ -295,7 +445,7 @@ lines. See
 [SECURITY.md](https://github.com/PreethamNoelP/checkride/blob/main/SECURITY.md)
 to report a vulnerability.
 
-## What it cannot do
+### What it cannot do
 
 checkride reads code; it does not run it. That makes it safe and fast, and
 it sets some honest limits:
@@ -315,40 +465,7 @@ it sets some honest limits:
 - **A 100/100 is not a certification.** It means every pattern checkride
   knows is in place — not that nothing else can go wrong.
 
-## How it works
-
-1. **Find the tools.** Decorators (`@mcp.tool()`, `@tool`,
-   `@function_tool`, ...), registrations (`Agent(tools=[...])`,
-   `FunctionTool.from_defaults(fn=...)`), and class-based tools.
-2. **Follow the calls** from those tools across files — imports, methods,
-   helpers, callbacks — to everything an agent can reach.
-3. **Check each destructive action** for approval that runs first, error
-   handling, and validated inputs; check each tool for logging and rate
-   limiting; check settings for permissive defaults.
-4. **Report** findings with the exact line and a fix, a score, and a
-   verdict — as text, JSON or SARIF.
-
-Two passes over the repository, one syntax-tree walk per file per pass, no
-code execution. Design details are in
-[CONTRIBUTING.md](https://github.com/PreethamNoelP/checkride/blob/main/CONTRIBUTING.md).
-
-## Project status
-
-Version 0.5 — usable today, and the rules are still being refined. Tested
-on Linux, Windows and macOS, Python 3.11–3.13: 1,226 automated tests, strict type
-checking, linting, the accuracy benchmark, and a build-and-install check of
-the published package, on every change.
-
-**Roadmap**
-
-- A benchmark built from real open-source MCP servers
-- Deeper value tracking across functions
-- TypeScript/JavaScript support
-- Plugins for custom rules
-- New checks: leaked secrets, server-side request forgery, over-broad tool
-  permissions
-
-## Contributing
+### Contributing
 
 The most useful contribution is a report of a wrong result — a real problem
 it missed, or a false alarm — with a small code sample. Each one becomes a
@@ -357,7 +474,10 @@ test case. See
 and the
 [changelog](https://github.com/PreethamNoelP/checkride/blob/main/CHANGELOG.md).
 
-## License
+Participation is governed by the
+[Code of Conduct](https://github.com/PreethamNoelP/checkride/blob/main/CODE_OF_CONDUCT.md).
+
+### License
 
 Released under the
 [Apache License 2.0](https://github.com/PreethamNoelP/checkride/blob/main/LICENSE).
