@@ -3,6 +3,7 @@ import ast
 import pytest
 
 from checkride.astutils import (
+    SENSITIVE_EXACT,
     FileContext,
     build_import_aliases,
     build_parent_map,
@@ -686,4 +687,172 @@ def test_sink_passed_by_reference_resolves_aliases():
     ],
 )
 def test_ordinary_callbacks_are_not_sites(call):
+    assert sensitive_label(first_call(call)) is None
+
+
+# --- every table entry is pinned to its label -------------------------------
+#
+# The lists below are written out by hand, not derived from the tables: a test
+# that loops over SENSITIVE_EXACT would shrink together with it and stay green
+# when an entry is deleted. Each name is checked end to end through
+# sensitive_label() and, for exact names, against the table itself --
+# `subprocess.Popen` and `os.rmdir` are also reachable through a suffix entry,
+# so deleting only the exact one changes no call's label.
+
+EXACT_SINKS = [
+    # file delete
+    ("os.unlink", "file delete"),
+    ("os.rmdir", "file delete"),
+    ("os.removedirs", "file delete"),
+    ("os.truncate", "file delete"),
+    # shell exec
+    ("os.popen", "shell exec"),
+    ("subprocess.call", "shell exec"),
+    ("subprocess.check_call", "shell exec"),
+    ("subprocess.check_output", "shell exec"),
+    ("subprocess.Popen", "shell exec"),
+    ("subprocess.getoutput", "shell exec"),
+    ("subprocess.getstatusoutput", "shell exec"),
+    ("os.execl", "shell exec"),
+    ("os.execle", "shell exec"),
+    ("os.execlp", "shell exec"),
+    ("os.execv", "shell exec"),
+    ("os.execve", "shell exec"),
+    ("os.execvp", "shell exec"),
+    ("os.execvpe", "shell exec"),
+    ("os.posix_spawn", "shell exec"),
+    ("os.posix_spawnp", "shell exec"),
+    ("os.spawnl", "shell exec"),
+    ("os.spawnv", "shell exec"),
+    ("pty.spawn", "shell exec"),
+    ("asyncio.create_subprocess_shell", "shell exec"),
+    ("asyncio.create_subprocess_exec", "shell exec"),
+    # code exec
+    ("exec", "code exec"),
+    ("pickle.load", "code exec"),
+    ("marshal.load", "code exec"),
+    ("marshal.loads", "code exec"),
+    ("dill.load", "code exec"),
+    ("dill.loads", "code exec"),
+    ("yaml.unsafe_load", "code exec"),
+    # state-changing HTTP
+    ("requests.delete", "remote delete"),
+    ("httpx.delete", "remote delete"),
+]
+
+
+@pytest.mark.parametrize(("name", "label"), EXACT_SINKS)
+def test_exact_sink_has_its_label(name, label):
+    assert sensitive_label(first_call(f"{name}(arg)")) == label
+
+
+@pytest.mark.parametrize(("name", "label"), EXACT_SINKS)
+def test_exact_table_entry_has_its_label(name, label):
+    assert SENSITIVE_EXACT.get(name) == label
+
+
+@pytest.mark.parametrize(
+    ("name", "label"), [(n, label) for n, label in EXACT_SINKS if "." in n]
+)
+def test_exact_sink_is_found_through_a_from_import(name, label):
+    module, _, attr = name.rpartition(".")
+    source = f"from {module} import {attr}\n{attr}(arg)\n"
+    assert labels(source) == [label]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "widget.popen(cmd)",
+        "widget.call(cmd)",
+        "widget.spawn(cmd)",
+        "widget.execv(path, argv)",
+        "widget.posix_spawn(path, argv, env)",
+        "widget.exec(code)",
+        "widget.truncate(0)",          # file.truncate() is ordinary I/O
+        "widget.load(stream)",
+        "widget.loads(blob)",
+        "session.delete(url)",         # only requests.delete / httpx.delete
+        "os.getcwd()",
+        "marshal.dump(obj, stream)",
+        "pickle.dump(obj, stream)",
+        "subprocess.list2cmdline(argv)",
+        "requests.get(url)",
+    ],
+)
+def test_exact_only_sinks_do_not_match_lookalikes(call):
+    assert sensitive_label(first_call(call)) is None
+
+
+SUFFIX_SINKS = [
+    # file delete
+    ("rmtree", "file delete"),
+    ("rmdir", "file delete"),
+    ("removedirs", "file delete"),
+    ("delete_file", "file delete"),
+    ("remove_file", "file delete"),
+    ("delete_directory", "file delete"),
+    ("remove_directory", "file delete"),
+    # shell exec
+    ("Popen", "shell exec"),
+    ("check_output", "shell exec"),
+    ("getoutput", "shell exec"),
+    ("getstatusoutput", "shell exec"),
+    ("create_subprocess_shell", "shell exec"),
+    # code exec
+    ("unsafe_load", "code exec"),
+    # remote delete
+    ("delete_object", "remote delete"),
+    ("delete_objects", "remote delete"),
+    ("delete_all", "remote delete"),
+    ("destroy_all", "remote delete"),
+    ("drop_table", "remote delete"),
+    ("drop_database", "remote delete"),
+    ("drop_collection", "remote delete"),
+    ("truncate_table", "remote delete"),
+    ("terminate_instances", "remote delete"),
+    # payment
+    ("create_charge", "payment"),
+    ("create_payment", "payment"),
+    ("send_payment", "payment"),
+    ("send_money", "payment"),
+    ("transfer_funds", "payment"),
+    ("wire_transfer", "payment"),
+    ("create_transfer", "payment"),
+    ("capture_payment", "payment"),
+    ("refund", "payment"),
+    ("payout", "payment"),
+    ("create_payout", "payment"),
+]
+
+
+@pytest.mark.parametrize(
+    "receiver", ["widget", "self.backend.store", "clients[key]", "make_client()"]
+)
+@pytest.mark.parametrize(("attr", "label"), SUFFIX_SINKS)
+def test_suffix_sink_matches_on_an_arbitrary_receiver(receiver, attr, label):
+    # None of these receivers is a known module, so only the suffix entry
+    # can be responsible for the label.
+    assert sensitive_label(first_call(f"{receiver}.{attr}(arg)")) == label
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "widget.drop(table)",
+        "widget.drop_tables()",         # the entry is the whole attribute name
+        "widget.delete_object_tags(k)",
+        "widget.delete_obj(k)",
+        "widget.transfer(a, b)",
+        "widget.pay(a)",
+        "widget.send(msg)",
+        "widget.terminate()",
+        "widget.truncate(0)",
+        "widget.payment_status(id)",
+        "widget.get_refund(id)",
+        "widget.unsafe_loader(s)",
+        "widget.remove(path)",
+    ],
+)
+def test_suffix_table_does_not_match_near_misses(call):
     assert sensitive_label(first_call(call)) is None
