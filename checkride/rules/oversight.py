@@ -33,8 +33,8 @@ def check(ctx: FileContext) -> tuple[int, int, list[Finding]]:
             continue
         sites += 1
         scope = fn if fn is not None else ctx.tree
-        model_controlled = fn is not None and ctx.is_entry(fn)
-        if approval.is_dominated(call, scope, exclude_params=model_controlled) or (
+        chosen = ctx.model_params(fn) if fn is not None else frozenset()
+        if approval.is_dominated(call, scope, exclude_params=chosen) or (
             fn is not None and (approval.decorated(fn) or ctx.is_gated(fn))
         ):
             passed += 1
@@ -42,7 +42,7 @@ def check(ctx: FileContext) -> tuple[int, int, list[Finding]]:
 
         name = call_name(call, ctx.import_aliases) or "<dynamic>"
         where = f"in '{fn.name}'" if fn is not None else "at module level"
-        if model_controlled and approval.is_dominated(call, scope, exclude_params=False):
+        if chosen and approval.is_dominated(call, scope, exclude_params=False):
             message = (
                 f"{label} call '{name}' {where} is gated only by a tool "
                 "argument, which the model chooses"

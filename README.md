@@ -270,8 +270,10 @@ The full rules, with every known blind spot:
 - uses: PreethamNoelP/checkride@v0.6.0
   with:
     path: .
-    fail-on-incomplete: "true"
 ```
+
+An `INCOMPLETE` scan fails the step by default; set
+`fail-on-incomplete: "false"` to let it pass.
 
 With GitHub code scanning (findings appear on the pull request):
 
@@ -300,8 +302,10 @@ repos:
     rev: v0.6.0
     hooks:
       - id: checkride
-        args: [--fail-on-incomplete]
 ```
+
+The hook scans `.` and fails an `INCOMPLETE` scan by default; extra `args`
+add options (`args: [--min-score, "80"]`).
 
 ## Command line
 
@@ -385,7 +389,7 @@ code execution. Design details are in
 
 | | |
 |---|---|
-| **Tests** | 1,312 automated tests on Linux, Windows and macOS, Python 3.11–3.13, plus strict type checking, linting, the accuracy benchmark and a build-and-install check of the published package, on every change |
+| **Tests** | 1,619 automated tests on Linux, Windows and macOS, Python 3.11–3.13, plus strict type checking, linting, the accuracy benchmark and a build-and-install check of the published package, on every change |
 | **Accuracy** | A labelled benchmark with published precision and recall, including the cases it gets wrong: [How accurate it is](#how-accurate-it-is) |
 | **License** | [Apache-2.0](https://github.com/PreethamNoelP/checkride/blob/main/LICENSE) |
 | **Changelog** | [CHANGELOG.md](https://github.com/PreethamNoelP/checkride/blob/main/CHANGELOG.md): changes that can alter a score or verdict are called out explicitly |
@@ -400,7 +404,6 @@ improves; the changelog says when.
 **Roadmap**
 
 - A benchmark built from real open-source MCP servers
-- Deeper value tracking across functions
 - TypeScript/JavaScript support
 - Plugins for custom rules
 - New checks: leaked secrets, server-side request forgery, over-broad tool
@@ -425,6 +428,10 @@ benchmark projects are written in the shape of real servers rather than
 taken from real repositories, and they deliberately include the cases
 checkride gets wrong —
 [benchmarks/README.md](https://github.com/PreethamNoelP/checkride/blob/main/benchmarks/README.md).
+A second, adversarial corpus written to break the approval check is
+published there too, with the cases it still gets wrong. Its numbers are
+high now because the fixes were written against it; they show which
+patterns are handled, not accuracy on unseen code.
 
 ### Is it safe to run?
 

@@ -37,8 +37,8 @@ reach.
 | Shape | Examples |
 |---|---|
 | A decorator naming a tool | `@mcp.tool()`, `@tool`, `@tool("name")`, `@server.call_tool()`, `@function_tool`, `@agent.tool_plain`, `@kernel_function`, `@register_for_llm()` |
-| Registration by reference | `mcp.add_tool(fn)`, `Tool(func=fn)`, `FunctionTool.from_defaults(fn=fn)`, `StructuredTool.from_function(fn)`, `register_function(fn, ...)`, any call with `tools=[...]`, `functions=[...]` or `function_map={...}` |
-| A tool table | module-level `TOOLS = [fn, ...]`, `tool_map = {"name": fn}` |
+| Registration by reference | `mcp.add_tool(fn)`, `mcp.tool()(fn)`, `Tool(func=fn)`, `FunctionTool.from_defaults(fn=fn)`, `StructuredTool.from_function(fn)`, `register_function(fn, ...)`, any call with `tools=[...]`, `functions=[...]` or `function_map={...}` |
+| A tool table | module-level `TOOLS = [fn, ...]`, `tool_map = {"name": fn}`; in a file that reads model tool calls (`message.tool_calls`), a table named for functions (`available_functions = {"name": fn}`, the OpenAI function-calling shape) |
 | A class-based tool | `run`, `_run`, `_arun`, `invoke`, `__call__`, `call`, `execute`, `forward` on a class whose base names a tool (`BaseTool`, `Tool`) |
 | Configuration | `extra_tool_decorators`, `extra_tool_entry_points` |
 
@@ -48,9 +48,16 @@ Abstract methods, `...`/`pass`/`raise NotImplementedError` stubs and
 **Reachability.** Everything an entry point calls is in scope, transitively
 and across files: local names, `self.method()`, module attributes through
 imports (absolute and relative), class constructors, and functions passed as
-callbacks (`asyncio.to_thread(helper)`). A method call on an unknown receiver
-links to every same-named function in the same file — an over-approximation
-that errs toward judging more code, never less. A call that resolves to a
+callbacks (`asyncio.to_thread(helper)`). A method call on an object whose
+class is known — built at module level (`OPS = Ops()`), locally, or on
+`self` in any method (`self.store = Store()`), or imported (`from .ops import
+store`) — resolves to that class's method, or to one inherited from a base
+class, in any file. `getattr(self, f"_do_{action}")()` reaches every method
+of the class whose name starts with the constant part (`_do_`, or all of
+them), and a dispatch table defined inside a function is followed like a
+module-level one. A method call on an unknown receiver links to every
+same-named function in the same file — an over-approximation that errs
+toward judging more code, never less. A call that resolves to a
 scanned function is not itself treated as a sink; the sinks inside that
 function are judged where they are.
 
@@ -141,8 +148,9 @@ in the table; a computed attribute on a dangerous module
 `getattr(cloudpickle, name)(blob)`) takes that module's worst member's label.
 
 **Limits shared by every rule.** A sink reached through a function's return
-value (`get_deleter()(p)`), a table built at run time, or a star import is
-invisible. Aliasing is one flat map
+value (`get_deleter()(p)`), a table built at run time (filled by
+`HANDLERS[k] = fn`), an object whose class is only known from a function's
+return value (`get_store().purge(p)`), or a star import is invisible. Aliasing is one flat map
 per file, so a local variable shadowing an imported name still resolves to
 the import. Python only: TypeScript/JavaScript MCP servers are not read.
 
@@ -162,7 +170,9 @@ A call is gated if any of these holds:
    approved(p): return` (any branch that returns, raises, breaks or exits),
    `assert human_review(p)`, or a bare call to an approval function —
    `require_approval(p)`, `await ctx.confirm(p)` — which is assumed to raise
-   on denial.
+   on denial. A bare call whose name says it sends or records something
+   (`send_confirmation_email(p)`, `log_approval_request(p)`,
+   `mark_approved(p)`) is not assumed to raise, and does not count.
 3. The enclosing function has an approval decorator — named for approval
    (`@requires_approval`), or defined in the scanned code with a wrapper
    that asks before calling the function it wraps (`@policy_checked`,
@@ -183,10 +193,30 @@ two assignment hops.
 - **a tool's own parameters** — `def delete(path, confirm: bool)` with `if
   not confirm: return` is the model approving itself. Framework-injected
   context (`ctx: Context`, `RunContextWrapper`, `ToolContext`) is not a
-  model-chosen parameter, so `await ctx.elicit(...)` does count. A finding
-  caused by this says "gated only by a tool argument, which the model
-  chooses";
-- permissive flags (`if settings.auto_approve:`, `if SKIP_CONFIRMATION:`);
+  model-chosen parameter, so `await ctx.elicit(...)` does count. Any value
+  built from a tool argument is the model's too, through any expression and
+  any number of assignments (`approved = str(confirm).lower() == "yes"`,
+  `confirmed = req.confirm`), and so is a helper's parameter that a tool
+  fills from one (`_delete(path, confirm)`), or a tool argument a nested
+  function reads. A value that asks a person (`ok =
+  request_approval(f"delete {path}")`) is not. A finding caused by this
+  says "gated only by a tool argument, which the model chooses";
+- permissive flags (`if settings.auto_approve:`, `if SKIP_CONFIRMATION:`),
+  the environment (`os.getenv(...)`, `os.environ[...]`), and any value built
+  from either, through any number of assignments (`approved =
+  settings.auto_approve`, `CONFIRMED = os.getenv("CONFIRM") == "1"`). Such a
+  value is configuration even when a person is also asked in it (`ok =
+  settings.auto_approve or request_approval(p)` can skip the question);
+- an MCP elicitation whose answer is not read: a bare `await
+  ctx.elicit(...)`, or a truthiness test of the result or of its `.action`
+  (`if not result:`, `if await ctx.elicit(...):`, `if not (r := ...):`,
+  `if bool(r):`, `if r.action:`). The
+  SDK returns a declined result rather than raising, and the result object is
+  always truthy, so only `result.action` (or another field) says what the
+  person chose;
+- stored state: an approval word on an attribute counts only when the
+  receiver is itself approval-related (`answer.confirmed` after `answer =
+  await ctx.elicit(...)`), not `if order.confirmed:` or `if self.approved:`;
 - names bound only to constants (`approved = True; if approved:`);
 - machine authorization (`is_authorized`, `authorize`) and lookalikes
   (`humanize`, `is_human_readable`);
@@ -201,8 +231,13 @@ two assignment hops.
 library that is not scanned, with a name that says nothing (`@guarded`), is
 a false failure — name it via `extra_approval_markers`, or record an
 [accepted risk](#accepted-risks). A read-only command through a shared
-subprocess helper (`git log`) is judged like any other shell exec. Values
-are followed through at most two assignments.
+subprocess helper (`git log`) is judged like any other shell exec. An
+approval result is followed through at most two assignments. A check that
+combines a person's answer with a permissive flag (`request_approval(p) and
+not SKIP_CONFIRM`) is read as configuration and reported. When a helper
+has a parameter the model chooses, its calls onward are judged with all of
+its parameters excluded, so a helper that gates on a second, trusted
+parameter is reported.
 
 <a id="audit-logging"></a>
 ## Rule 2 — Audit logging (`audit-logging`, 20 pts)

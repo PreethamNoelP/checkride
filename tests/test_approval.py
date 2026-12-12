@@ -35,8 +35,17 @@ def gated(body: str, params: str = "path", config: RuleConfig | None = None) -> 
     "if not await confirm_with_user(path):\n    raise PermissionError\nshutil.rmtree(path)",
     "if request_approval(path):\n    shutil.rmtree(path)",
     "require_approval('wipe', path)\nshutil.rmtree(path)",
-    "await ctx.elicit('Delete?')\nshutil.rmtree(path)",
     "assert human_review(path)\nshutil.rmtree(path)",
+    "answer = await ctx.elicit('Delete?')\nif answer.action == 'accept' and answer.data.confirm:\n    shutil.rmtree(path)",
+    "if not approvals.request(path).approved:\n    return\nshutil.rmtree(path)",
+    "require_confirmation(path)\nshutil.rmtree(path)",
+    # a gate entered on self, and an approval service held on self
+    "with self.approval_gate:\n    shutil.rmtree(path)",
+    "if not self.approvals.granted:\n    return\nshutil.rmtree(path)",
+    # a project's own helper named elicit that returns a bool
+    "if not await elicit(ctx, 'Delete?'):\n    return\nshutil.rmtree(path)",
+    # the walrus form, read correctly
+    "if (r := await ctx.elicit('Delete?')).action != 'accept':\n    return\nshutil.rmtree(path)",
     "ok = request_approval(path)\nif not ok:\n    return\nshutil.rmtree(path)",
     "answer = input('really? ')\nif answer == 'y':\n    shutil.rmtree(path)",
     "request_approval(path) and shutil.rmtree(path)",
@@ -93,6 +102,22 @@ def test_approval_decorator_passes():
     "if x:\n    if not request_approval(path):\n        return\nshutil.rmtree(path)",
     # approval in a nested helper never runs here
     "def check():\n    return request_approval(path)\nshutil.rmtree(path)",
+    # an elicitation result is returned, not raised, and is always truthy
+    "await ctx.elicit('Delete?')\nshutil.rmtree(path)",
+    "answer = await ctx.elicit('Delete?')\nif not answer:\n    return\nshutil.rmtree(path)",
+    "if await ctx.elicit('Delete?'):\n    shutil.rmtree(path)",
+    "answer = await ctx.elicit('Delete?')\nok = answer\nassert ok\nshutil.rmtree(path)",
+    "if not (r := await ctx.elicit('Delete?')):\n    return\nshutil.rmtree(path)",
+    "r = await ctx.elicit('Delete?')\nif not bool(r):\n    return\nshutil.rmtree(path)",
+    "r = await ctx.elicit('Delete?')\nif r.action:\n    shutil.rmtree(path)",
+    "if not (await ctx.elicit('Delete?')).action:\n    return\nshutil.rmtree(path)",
+    # names that send or record something are not a decision
+    "send_confirmation_email(path)\nshutil.rmtree(path)",
+    "log_approval_request(path)\nshutil.rmtree(path)",
+    "mark_approved(path)\nshutil.rmtree(path)",
+    # stored state is not this action's approval
+    "order = load(path)\nif order.confirmed:\n    shutil.rmtree(path)",
+    "if self.approved:\n    shutil.rmtree(path)",
 ])
 def test_bypass_shapes_stay_critical(body):
     sites, passed, findings = judge(body)
@@ -174,3 +199,37 @@ def test_call_on_the_refused_side_is_not_gated(body):
 def test_call_on_the_approved_side_is_gated(body):
     assert gated(body, params="path, ctx: Context")
 
+
+
+# --- model-chosen and configured values, however they are transformed -----
+
+@pytest.mark.parametrize("body, params", [
+    ("approved = str(confirm).lower() == 'yes'\nif not approved:\n    return\nshutil.rmtree(path)", "path, confirm"),
+    ("approved = bool(confirm)\nif approved:\n    shutil.rmtree(path)", "path, confirm"),
+    ("confirmed = req.confirm\nif confirmed:\n    shutil.rmtree(req.path)", "req"),
+    ("approved = os.getenv('APPROVE') == '1'\nif approved:\n    shutil.rmtree(path)", "path"),
+    ("approved = os.environ['APPROVE']\nif approved:\n    shutil.rmtree(path)", "path"),
+    ("approved = settings.auto_approve\nif approved:\n    shutil.rmtree(path)", "path"),
+    ("ok = settings.auto_approve or request_approval(path)\nif ok:\n    shutil.rmtree(path)", "path"),
+])
+def test_transformed_model_or_config_values_are_not_approval(body, params):
+    sites, passed, _ = judge(body, params)
+    assert passed < sites
+
+
+@pytest.mark.parametrize("body", [
+    "ok = request_approval(f'delete {path}')\nif ok:\n    shutil.rmtree(path)",
+    "ok = request_approval(path, timeout=os.getenv('T'))\nif not ok:\n    return\nshutil.rmtree(path)",
+])
+def test_approval_asked_about_a_model_value_still_counts(body):
+    assert gated(body)
+
+
+def test_an_environment_flag_at_module_level_is_not_approval():
+    src = (
+        "import os, shutil\n"
+        "CONFIRMED = os.getenv('CONFIRM') == '1'\n"
+        "@mcp.tool()\ndef tool(path):\n    if CONFIRMED:\n        shutil.rmtree(path)\n"
+    )
+    sites, passed, _ = oversight.check(FileContext.from_source(src, path="mem.py"))
+    assert (sites, passed) == (1, 0)
