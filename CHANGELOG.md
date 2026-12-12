@@ -15,13 +15,19 @@ explicitly.
 
 ### Fixed (scores and verdicts can change)
 
+- **Missing code-execution sinks**: `runpy.run_path`, `runpy.run_module`,
+  `cloudpickle.load` and `cloudpickle.loads` are now detected, including
+  calls through imports, aliases and computed `getattr` on these modules.
+  Repositories using these calls can receive new findings and different
+  scores or verdicts. Generic loader names, `json.loads` and
+  `yaml.load(..., Loader=SafeLoader)` remain unflagged.
 - **An MCP elicitation is approval only when its answer is read.** A bare
   `await ctx.elicit(...)`, and a truthiness test of the result or its
   `.action` (`if not result:`, `if await ctx.elicit(...):`, `if not (r :=
   ...):`, `if r.action:`), used to gate the call after them. A project's own
-  helper named `elicit(...)` is not mistaken for the SDK call. The SDK returns a declined result
-  instead of raising, and the result is always truthy, so none of them
-  stopped anything. Check `result.action` (`!= "accept"`) instead.
+  helper named `elicit(...)` is not mistaken for the SDK call. The SDK
+  returns a declined result instead of raising, and the result is always
+  truthy, so none of them stopped anything. Check `result.action` (`!= "accept"`) instead.
 - **Calls that only send or record are not approval.** A bare
   `send_confirmation_email(...)`, `log_approval_request(...)` or
   `mark_approved(...)` used to count as a guard assumed to raise on denial.
@@ -37,7 +43,6 @@ explicitly.
   `fail-on-incomplete: "false"` to keep the old behavior. The hook's `.`
   target moved into `entry`, so a project's own `args` can no longer drop
   it.
-
 - **A tool argument stays the model's however it is passed on.** `approved =
   str(confirm).lower() == "yes"`, `confirmed = req.confirm`, a helper
   parameter filled from a tool argument (`_delete(path, confirm)` then `if
@@ -68,14 +73,7 @@ Scans do more work per function: about 15–25% slower on large packages
 - **An adversarial benchmark corpus** (`benchmarks/adversarial/`), run in
   CI, with the cases checkride still gets wrong labelled `known-miss`.
   `benchmarks/run.py` gains an `expect-clean` label for safe sites (giving a
-  false-positive rate) and an `, known-wrong` verdict marker.
-
-- **Missing code-execution sinks**: `runpy.run_path`, `runpy.run_module`,
-  `cloudpickle.load` and `cloudpickle.loads` are now detected, including
-  calls through imports, aliases and computed `getattr` on these modules.
-  Repositories using these calls can receive new findings and different
-  scores or verdicts. Generic loader
-  names, `json.loads` and `yaml.load(..., Loader=SafeLoader)` remain unflagged.
+  false-positive rate) and a `, known-wrong` verdict marker.
 
 ## [0.6.0] — 2026-10-18
 
