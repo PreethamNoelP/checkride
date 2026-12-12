@@ -11,6 +11,8 @@ explicitly.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-12
+
 ### Fixed (scores and verdicts can change)
 
 - **An MCP elicitation is approval only when its answer is read.** A bare

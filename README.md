@@ -267,7 +267,7 @@ The full rules, with every known blind spot:
 **GitHub Actions**
 
 ```yaml
-- uses: PreethamNoelP/checkride@v0.6.0
+- uses: PreethamNoelP/checkride@v0.7.0
   with:
     path: .
 ```
@@ -278,7 +278,7 @@ An `INCOMPLETE` scan fails the step by default; set
 With GitHub code scanning (findings appear on the pull request):
 
 ```yaml
-- uses: PreethamNoelP/checkride@v0.6.0
+- uses: PreethamNoelP/checkride@v0.7.0
   with:
     sarif-file: checkride.sarif
   continue-on-error: true
@@ -292,14 +292,14 @@ readability; pin them to a commit SHA as this repository's own workflows do.)
 
 Inputs: `path`, `min-score`, `scope`, `fail-on-incomplete`, `sarif-file`,
 `config`, `no-config`. For the strictest supply-chain posture, pin the tag's
-full commit SHA instead of `v0.6.0`.
+full commit SHA instead of `v0.7.0`.
 
 **pre-commit**
 
 ```yaml
 repos:
   - repo: https://github.com/PreethamNoelP/checkride
-    rev: v0.6.0
+    rev: v0.7.0
     hooks:
       - id: checkride
 ```
@@ -397,7 +397,7 @@ code execution. Design details are in
 | **Security** | [Is it safe to run?](#is-it-safe-to-run), and [SECURITY.md](https://github.com/PreethamNoelP/checkride/blob/main/SECURITY.md) to report a vulnerability |
 | **Contributing** | [CONTRIBUTING.md](https://github.com/PreethamNoelP/checkride/blob/main/CONTRIBUTING.md) and the [Code of Conduct](https://github.com/PreethamNoelP/checkride/blob/main/CODE_OF_CONDUCT.md) |
 
-**Status:** version 0.6 — usable today, and the rules are still being
+**Status:** version 0.7 — usable today, and the rules are still being
 refined. Expect scores and verdicts to move between releases as detection
 improves; the changelog says when.
 
