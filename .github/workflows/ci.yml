@@ -240,6 +240,10 @@ jobs:
         run: |
           python benchmarks/run.py
           python benchmarks/run.py --markdown >> "$GITHUB_STEP_SUMMARY"
+      - name: Adversarial corpus matches its labels
+        run: |
+          python benchmarks/run.py --corpus benchmarks/adversarial
+          python benchmarks/run.py --corpus benchmarks/adversarial --markdown >> "$GITHUB_STEP_SUMMARY"
 
   package:
     # What a user installs is the wheel, not the checkout. Build it, install

@@ -978,6 +978,11 @@ class FileContext:
             return True
         return fn is not None and self.key(fn) in self.index.reachable
 
+    def model_params(self, fn: "FunctionNode") -> frozenset[str]:
+        """Names in `fn` whose values the model chooses: a tool's own
+        parameters, a helper's that a tool fills, a closure's outer ones."""
+        return self.index.model_params.get(self.key(fn), frozenset())
+
     def is_gated(self, fn: "FunctionNode") -> bool:
         """True if every reachable call path into `fn` passes an approval
         check (or `fn` has an approval decorator)."""

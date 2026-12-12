@@ -21,7 +21,17 @@ because none of them is evidence that a human decided anything:
   - names bound only to constants (`approved = True`);
   - for tool entry points, the function's own parameters: a tool argument
     is chosen by the model, so `if confirm:` on a `confirm` parameter is
-    the model approving itself.
+    the model approving itself;
+  - an attribute that only stores state (`if order.confirmed:`): approval
+    words on the attribute count only through an approval-related receiver
+    (`answer.confirmed` where `answer = await ctx.elicit(...)`);
+  - a bare call whose name says it only sends or records something
+    (`send_confirmation_email(...)`, `log_approval_request(...)`): it is not
+    assumed to raise on denial;
+  - an MCP elicitation result used without reading its answer: a bare
+    `await ctx.elicit(...)`, or `if not result:`. The SDK returns a declined
+    result instead of raising, and the result object is always truthy; only
+    `result.action` (or another field) says what the person chose.
 
 Polarity is checked: a condition is read as true-when-approved (`if
 approved:`, `answer == "y"`) or true-when-refused (`if not approved:`,
@@ -31,7 +41,11 @@ return` before the call, which acts exactly when approval was refused, is
 not a gate. A condition whose polarity cannot be read is accepted either
 way rather than guessed.
 
-Known limit: a value is not traced further than two assignments.
+Values a tool's caller chooses (its parameters, a helper's parameters a
+tool fills, see callgraph.py) and configuration (permissive flags, the
+environment) are followed through any expression and any number of
+assignments. Known limit: an approval result is followed through at most
+two assignments.
 """
 
 import ast
@@ -39,7 +53,13 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import lru_cache
 
-from checkride.astutils import FunctionNode, call_name, iter_scope
+from checkride.astutils import (
+    FunctionNode,
+    call_name,
+    dotted_name,
+    iter_scope,
+    word_tokens,
+)
 
 APPROVAL_STEMS = ("approv", "confirm", "consent")
 # Matched against the name with underscores removed, so ask_human,
@@ -49,6 +69,24 @@ APPROVAL_PHRASES = (
     "requesthuman", "manualreview", "signoff", "elicit",
 )
 EXIT_CALLS = frozenset({"sys.exit", "os._exit", "exit", "quit"})
+
+# MCP SDK elicitation entry points. They return the person's answer as a
+# result object (action accept/decline/cancel); a refusal never raises.
+ELICIT_METHODS = frozenset({"elicit", "elicit_form", "elicit_url", "elicit_with_validation"})
+
+# Words in a bare call's name that say it sends or records something rather
+# than waiting for a decision: `send_confirmation_email(user)` contains
+# "confirm" but approves nothing, and nothing suggests it raises on denial.
+SIDE_EFFECT_WORDS = frozenset({
+    "send", "log", "record", "audit", "notify", "notification", "email",
+    "mail", "sms", "message", "print", "emit", "track", "save", "store",
+    "write", "publish", "post", "show", "display", "render", "format",
+    "create", "build", "make", "add", "append", "queue", "enqueue",
+    "schedule", "set", "mark", "update", "event", "receipt",
+})
+
+# Reads of the process environment: deployment configuration, not a person.
+ENV_READS = frozenset({"os.getenv", "os.environ.get", "os.environ"})
 
 # Words that make a condition true when approval was refused.
 DENIAL_WORDS = frozenset({
@@ -104,6 +142,47 @@ def _terminates(block: list[ast.stmt]) -> bool:
     return False
 
 
+def _is_elicit_call(node: ast.AST) -> bool:
+    if isinstance(node, ast.Await):
+        node = node.value
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        return func.attr in ELICIT_METHODS
+    # A bare `elicit(...)` is usually the project's own helper returning a
+    # bool; the SDK's only module-level form is elicit_with_validation.
+    return isinstance(func, ast.Name) and func.id == "elicit_with_validation"
+
+
+def _is_elicit_truthiness(test: ast.AST, elicited: frozenset[str]) -> bool:
+    """True if `test` only asks whether an elicitation result (or its
+    `.action`, a non-empty string either way) is truthy, which it always is.
+    Sees through `await`, `(r := ...)` and `bool(...)`."""
+    while True:
+        if isinstance(test, (ast.Await, ast.NamedExpr)):
+            test = test.value
+        elif (
+            isinstance(test, ast.Call) and isinstance(test.func, ast.Name)
+            and test.func.id == "bool" and len(test.args) == 1 and not test.keywords
+        ):
+            test = test.args[0]
+        else:
+            break
+    if isinstance(test, ast.Attribute) and test.attr == "action":
+        test = test.value
+        if _is_elicit_call(test):
+            return True
+    if _is_elicit_call(test):
+        return True
+    return isinstance(test, ast.Name) and test.id in elicited
+
+
+def _records_only(name: str) -> bool:
+    """True if a call named `name` reads as a side effect, not a decision."""
+    return bool(word_tokens(name.rsplit(".", 1)[-1]) & SIDE_EFFECT_WORDS)
+
+
 def _root_name(node: ast.expr) -> str | None:
     while isinstance(node, (ast.Attribute, ast.Subscript)):
         node = node.value
@@ -149,6 +228,7 @@ class _Facts:
     constant_names: frozenset[str]  # bound only to literals in this scope
     bound_names: frozenset[str]   # bound at all in this scope
     tainted: frozenset[str]       # assigned from an approval call
+    elicited: frozenset[str] = frozenset()  # an elicitation result, or a copy
 
 
 class ApprovalAnalyzer:
@@ -170,13 +250,19 @@ class ApprovalAnalyzer:
         self.extra = extra_markers
         self.is_sink = is_sink
         self.scope_nodes = scope_nodes
-        self._facts: dict[tuple[int, bool], _Facts] = {}
+        self._facts: dict[tuple[int, bool | frozenset[str]], _Facts] = {}
         self._may_approve: dict[int, bool] = {}
+        self._binding_cache: dict[int, dict[str, list[ast.expr | None]]] = {}
+        self._source_walks: dict[int, tuple[frozenset[str], bool, frozenset[str | None]]] = {}
 
     # -- scope facts ---------------------------------------------------
 
     def _bindings(self, scope: ast.AST) -> dict[str, list[ast.expr | None]]:
+        cached = self._binding_cache.get(id(scope))
+        if cached is not None:
+            return cached
         bindings: dict[str, list[ast.expr | None]] = {}
+        self._binding_cache[id(scope)] = bindings
 
         def bind(target: ast.expr, value: ast.expr | None) -> None:
             if isinstance(target, ast.Name):
@@ -200,35 +286,147 @@ class ApprovalAnalyzer:
                     bind(target, value)
         return bindings
 
-    def facts(self, scope: ast.AST, exclude_params: bool) -> _Facts:
+    def _sources(
+        self, value: ast.AST, seed: frozenset[str] | set[str]
+    ) -> tuple[set[str], bool, bool]:
+        """What a value is built from, outside any approval call in it: the
+        names it reads, whether it reads configuration (a permissive flag or
+        the environment), and whether it asks for approval at all. An
+        approval call rooted at a `seed` name (`confirm.lower()`) is not an
+        ask: it only reads that name."""
+        names, config, ask_roots = self._walk_sources(value)
+        return (
+            set(names) | {r for r in ask_roots if r is not None and r in seed},
+            config,
+            any(r is None or r not in seed for r in ask_roots),
+        )
+
+    def _walk_sources(
+        self, value: ast.AST
+    ) -> tuple[frozenset[str], bool, frozenset[str | None]]:
+        """One walk per expression, cached: names read and configuration read
+        outside approval calls, and the root name of each approval call."""
+        cached = self._source_walks.get(id(value))
+        if cached is not None:
+            return cached
+        permissive = _permissive_flags()
+        names: set[str] = set()
+        roots: set[str | None] = set()
+        config = False
+        stack: list[ast.AST] = [value]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ast.Call) and not self.is_sink(node):
+                name = call_name(node, self.aliases)
+                if name is not None and is_approval_name(name, self.extra):
+                    roots.add(_root_name(node.func))
+                    continue
+                if name in ENV_READS:
+                    config = True
+            if isinstance(node, ast.Name):
+                names.add(node.id)
+                config = config or collapse(node.id) in permissive
+            elif isinstance(node, ast.Attribute):
+                config = config or collapse(node.attr) in permissive or (
+                    dotted_name(node, self.aliases) in ENV_READS
+                )
+            stack.extend(ast.iter_child_nodes(node))
+        result = (frozenset(names), config, frozenset(roots))
+        self._source_walks[id(value)] = result
+        return result
+
+    def param_sources(self, fn: FunctionNode) -> dict[str, frozenset[str]]:
+        """For each name in `fn`, the parameters of `fn` its value is built
+        from (a parameter maps to itself), through any expression and any
+        number of assignments; values that ask for approval are not followed."""
+        a = fn.args
+        own = [*a.posonlyargs, *a.args, *a.kwonlyargs]
+        sources: dict[str, frozenset[str]] = {x.arg: frozenset({x.arg}) for x in own}
+        bindings = self._bindings(fn)
+        grew = True
+        while grew:
+            grew = False
+            for name, values in bindings.items():
+                for v in values:
+                    if v is None:
+                        continue
+                    read, _config, asks = self._sources(v, set(sources))
+                    if asks:
+                        continue
+                    found = frozenset().union(*(sources[r] for r in read if r in sources))
+                    if found - sources.get(name, frozenset()):
+                        sources[name] = sources.get(name, frozenset()) | found
+                        grew = True
+        return sources
+
+    def facts(self, scope: ast.AST, exclude_params: bool | frozenset[str]) -> _Facts:
+        """`exclude_params`: True excludes the function's own model-chosen
+        parameters, a set excludes exactly those names (a helper's parameters
+        a tool fills, or a closure's outer ones), False excludes nothing."""
         key = (id(scope), exclude_params)
         cached = self._facts.get(key)
         if cached is not None:
             return cached
-        params = (
-            _function_params(scope)
-            if exclude_params and isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))
-            else frozenset()
-        )
+        if exclude_params is True:
+            params = (
+                _function_params(scope)
+                if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))
+                else frozenset()
+            )
+        else:
+            params = exclude_params or frozenset()
         bindings = self._bindings(scope)
         constant = {
             name for name, values in bindings.items()
             if values and all(isinstance(v, ast.Constant) for v in values)
         }
-        # `approved = ok` where `ok` is a model-chosen parameter is the model
-        # approving itself with an extra step. Copies are followed to a fixed
-        # point so `a = ok; b = a` is caught too.
-        copies = set(params)
-        grew = True
-        while grew:
-            grew = False
-            for name, values in bindings.items():
-                if name not in copies and values and all(
-                    isinstance(v, ast.Name) and v.id in copies for v in values
-                ):
-                    copies.add(name)
-                    grew = True
-        params = frozenset(copies)
+
+        def spread(seed: set[str], from_config: bool) -> frozenset[str]:
+            """`seed` plus every name a value of which is built from a member
+            (through any expression, `str(confirm).lower() == "yes"`,
+            `req.confirm`), or from configuration when `from_config`. A value
+            that also asks for approval is not built from the model's input."""
+            grew = True
+            while grew:
+                grew = False
+                for name, values in bindings.items():
+                    if name in seed:
+                        continue
+                    for v in values:
+                        if v is None:
+                            continue
+                        read, config, asks = self._sources(v, seed)
+                        if (from_config and (config or read & seed)) or (
+                            not from_config and read & seed and not asks
+                        ):
+                            seed.add(name)
+                            grew = True
+                            break
+            return frozenset(seed)
+
+        # `approved = bool(ok)` where `ok` is a model-chosen parameter is the
+        # model approving itself with extra steps.
+        params = spread(set(params), from_config=False) if params else params
+        # `approved = settings.auto_approve`, `CONFIRMED = os.getenv(...) ==
+        # "1"`: configuration, never a person's decision for this call.
+        # shortcut: config wins even when a person is also asked
+        # (`ok = request_approval(p) and not SKIP_CONFIRM` reads as config),
+        # erring toward a finding; split the operands if that shows up.
+        constant |= spread(set(), from_config=True)
+
+        def with_copies(seed: set[str]) -> frozenset[str]:
+            """`seed` plus every name bound only to copies of its members."""
+            grew = True
+            while grew:
+                grew = False
+                for name, values in bindings.items():
+                    if name not in seed and values and all(
+                        isinstance(v, ast.Name) and v.id in seed for v in values
+                    ):
+                        seed.add(name)
+                        grew = True
+            return frozenset(seed)
+
         if scope is not self.tree:
             module = self.facts(self.tree, False)
             constant |= {
@@ -240,11 +438,18 @@ class ApprovalAnalyzer:
         for _ in range(2):
             current = _Facts(params, partial.constant_names, partial.bound_names, frozenset(tainted))
             for name, values in bindings.items():
-                if name in params or name in tainted:
+                if name in params or name in tainted or name in partial.constant_names:
                     continue
                 if any(v is not None and self._mentions(v, current) for v in values):
                     tainted.add(name)
-        result = _Facts(params, partial.constant_names, partial.bound_names, frozenset(tainted))
+        elicited = with_copies({
+            name for name, values in bindings.items()
+            if any(v is not None and _is_elicit_call(v) for v in values)
+        })
+        result = _Facts(
+            params, partial.constant_names, partial.bound_names,
+            frozenset(tainted), elicited,
+        )
         self._facts[key] = result
         return result
 
@@ -289,17 +494,25 @@ class ApprovalAnalyzer:
                     return True
                 continue
             if isinstance(node, ast.Attribute):
-                root = _root_name(node)
-                if (root is None or root not in facts.params) and is_approval_name(
-                    node.attr, self.extra
+                # Approval words on the last attribute alone
+                # (`order.confirmed`) are stored state, not a decision; an
+                # approval-named receiver (`self.approvals.granted`) counts,
+                # as a bare `approvals.granted` does.
+                receiver = node.value
+                if isinstance(receiver, ast.Attribute) and is_approval_name(
+                    receiver.attr, self.extra
                 ):
-                    return True
-                stack.append(node.value)
+                    root = _root_name(receiver)
+                    if root is None or root not in facts.params:
+                        return True
+                stack.append(receiver)
                 continue
             stack.extend(ast.iter_child_nodes(node))
         return False
 
-    def mentions(self, expr: ast.AST, scope: ast.AST, exclude_params: bool) -> bool:
+    def mentions(
+        self, expr: ast.AST, scope: ast.AST, exclude_params: bool | frozenset[str]
+    ) -> bool:
         return self._mentions(expr, self.facts(scope, exclude_params))
 
     # -- dominance -----------------------------------------------------
@@ -361,6 +574,9 @@ class ApprovalAnalyzer:
             if isinstance(test.op, ast.Or) == when_true:
                 return all(self._approves(v, facts, when_true) for v in test.values)
             return any(self._approves(v, facts, when_true) for v in test.values)
+        if _is_elicit_truthiness(test, facts.elicited):
+            # The result object is truthy whatever the person answered.
+            return False
         if not self._mentions(test, facts):
             return False
         polarity = self._polarity(test, facts)
@@ -382,7 +598,14 @@ class ApprovalAnalyzer:
             value = stmt.value
             if isinstance(value, ast.Await):
                 value = value.value
-            return isinstance(value, ast.Call) and self._approval_call(value, facts)
+            if not isinstance(value, ast.Call) or _is_elicit_call(value):
+                return False
+            name = call_name(value, self.aliases)
+            return (
+                self._approval_call(value, facts)
+                and name is not None
+                and not _records_only(name)
+            )
         return False
 
     def _scope_may_approve(self, scope: ast.AST) -> bool:
@@ -404,7 +627,9 @@ class ApprovalAnalyzer:
             self._may_approve[id(scope)] = cached
         return cached
 
-    def is_dominated(self, node: ast.AST, scope: ast.AST, exclude_params: bool) -> bool:
+    def is_dominated(
+        self, node: ast.AST, scope: ast.AST, exclude_params: bool | frozenset[str]
+    ) -> bool:
         """True if an approval check runs before `node` on every path to it
         within `scope` (see the module docstring for what counts)."""
         if not self._scope_may_approve(scope):
@@ -428,7 +653,15 @@ class ApprovalAnalyzer:
                         return True
             elif isinstance(parent, (ast.With, ast.AsyncWith)):
                 if any(s is child for s in parent.body) and any(
-                    self._mentions(item.context_expr, facts) for item in parent.items
+                    self._mentions(item.context_expr, facts)
+                    # Entering a gate (`with self.approval_gate:`) is an
+                    # action, not stored state.
+                    or (
+                        isinstance(item.context_expr, ast.Attribute)
+                        and is_approval_name(item.context_expr.attr, self.extra)
+                        and _root_name(item.context_expr) not in facts.params
+                    )
+                    for item in parent.items
                 ):
                     return True
             elif isinstance(

@@ -397,3 +397,161 @@ def test_rebound_local_alias_is_not_followed(tmp_path):
         + "@mcp.tool()\ndef t(p: str):\n    f = do_rm\n    f = other\n    f(p)\n"
     )
     assert scan(target, Config()).out_of_scope_sensitive_calls == 1
+
+
+# --- calls on objects, dynamic dispatch, and more registration shapes -----
+
+def _write(root, files):
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
+def _oversight(report):
+    return sorted((f.file, f.function) for f in report.findings if f.rule == "human-oversight")
+
+
+@pytest.mark.parametrize("files, expected", [
+    # a module-level object of a class from another file
+    ({"pkg/__init__.py": "", "pkg/ops.py": "import shutil\nclass Ops:\n    def wipe(self, p):\n        shutil.rmtree(p)\n",
+      "pkg/server.py": "from .ops import Ops\nOPS = Ops()\n@mcp.tool()\ndef t(p):\n    OPS.wipe(p)\n"},
+     ("pkg/ops.py", "Ops.wipe")),
+    # an object imported from another module
+    ({"pkg/__init__.py": "", "pkg/ops.py": "import shutil\nclass Store:\n    def purge(self, p):\n        shutil.rmtree(p)\nstore = Store()\n",
+      "pkg/server.py": "from .ops import store\n@mcp.tool()\ndef t(p):\n    store.purge(p)\n"},
+     ("pkg/ops.py", "Store.purge")),
+    # a method inherited from a base class in another file
+    ({"pkg/__init__.py": "", "pkg/base.py": "import shutil\nclass Base:\n    def _wipe(self, p):\n        shutil.rmtree(p)\n",
+      "pkg/server.py": "from .base import Base\nclass H(Base):\n    def go(self, p):\n        self._wipe(p)\nH_ = H()\n@mcp.tool()\ndef t(p):\n    H_.go(p)\n"},
+     ("pkg/base.py", "Base._wipe")),
+    # an object held on self, built from a class in another file
+    ({"pkg/__init__.py": "", "pkg/ops.py": "import shutil\nclass Ops:\n    def wipe(self, p):\n        shutil.rmtree(p)\n",
+      "pkg/server.py": "from .ops import Ops\nclass S:\n    def __init__(self):\n        self.ops = Ops()\n    @tool\n    def t(self, p):\n        self.ops.wipe(p)\n"},
+     ("pkg/ops.py", "Ops.wipe")),
+    # a class attribute read through self
+    ({"pkg/__init__.py": "", "pkg/ops.py": "import shutil\nclass Ops:\n    def wipe(self, p):\n        shutil.rmtree(p)\n",
+      "pkg/server.py": "from .ops import Ops\nclass S:\n    ops = Ops()\n    @tool\n    def t(self, p):\n        self.ops.wipe(p)\n"},
+     ("pkg/ops.py", "Ops.wipe")),
+    # an annotated attribute on self
+    ({"pkg/__init__.py": "", "pkg/ops.py": "import shutil\nclass Ops:\n    def wipe(self, p):\n        shutil.rmtree(p)\n",
+      "pkg/server.py": "from .ops import Ops\nclass S:\n    def __init__(self):\n        self.ops: Ops = Ops()\n    @tool\n    def t(self, p):\n        self.ops.wipe(p)\n"},
+     ("pkg/ops.py", "Ops.wipe")),
+    # an object injected through an annotated parameter
+    ({"pkg/__init__.py": "", "pkg/ops.py": "import shutil\nclass Ops:\n    def wipe(self, p):\n        shutil.rmtree(p)\n",
+      "pkg/server.py": "from .ops import Ops\nclass S:\n    def __init__(self, ops: Ops):\n        self.ops = ops\n    @tool\n    def t(self, p):\n        self.ops.wipe(p)\n"},
+     ("pkg/ops.py", "Ops.wipe")),
+    # a tool parameter annotated with the class
+    ({"pkg/__init__.py": "", "pkg/ops.py": "import shutil\nclass Ops:\n    def wipe(self, p):\n        shutil.rmtree(p)\n",
+      "pkg/server.py": "from .ops import Ops\n@mcp.tool()\ndef t(p, ops: Optional[Ops] = None):\n    ops.wipe(p)\n"},
+     ("pkg/ops.py", "Ops.wipe")),
+    # a call on a freshly built object
+    ({"pkg/__init__.py": "", "pkg/ops.py": "import shutil\nclass Ops:\n    def wipe(self, p):\n        shutil.rmtree(p)\n",
+      "pkg/server.py": "from . import ops\n@mcp.tool()\ndef t(p):\n    ops.Ops().wipe(p)\n"},
+     ("pkg/ops.py", "Ops.wipe")),
+    # an object entered with `with`
+    ({"pkg/__init__.py": "", "pkg/ops.py": "import shutil\nclass Ops:\n    def wipe(self, p):\n        shutil.rmtree(p)\n",
+      "pkg/server.py": "from .ops import Ops\n@mcp.tool()\ndef t(p):\n    with Ops() as o:\n        o.wipe(p)\n"},
+     ("pkg/ops.py", "Ops.wipe")),
+    # a local object
+    ({"pkg/__init__.py": "", "pkg/ops.py": "import shutil\nclass Ops:\n    def wipe(self, p):\n        shutil.rmtree(p)\n",
+      "pkg/server.py": "from .ops import Ops\n@mcp.tool()\ndef t(p):\n    ops = Ops()\n    ops.wipe(p)\n"},
+     ("pkg/ops.py", "Ops.wipe")),
+])
+def test_method_calls_on_objects_resolve_across_files(files, expected, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write(tmp_path, files)
+    report = scan(tmp_path, Config(min_score=0))
+    assert expected in _oversight(report)
+    assert report.out_of_scope_sensitive_calls == 0
+
+
+def test_an_unrelated_class_with_the_same_method_is_not_reached(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/ops.py": "import shutil\nclass Ops:\n    def wipe(self, p):\n        return p\n"
+                      "class Other:\n    def wipe(self, p):\n        shutil.rmtree(p)\n",
+        "pkg/server.py": "from .ops import Ops\nOPS = Ops()\n@mcp.tool()\ndef t(p):\n    OPS.wipe(p)\n",
+    })
+    report = scan(tmp_path, Config(min_score=0))
+    assert _oversight(report) == []
+    assert report.out_of_scope_sensitive_calls == 1
+
+
+def test_getattr_on_self_reaches_the_methods_its_name_can_pick():
+    ctx = ctx_of(
+        "import shutil\n"
+        "class D:\n"
+        "    def run(self, action, p):\n        getattr(self, f'_do_{action}')(p)\n"
+        "    def _do_delete(self, p):\n        shutil.rmtree(p)\n"
+        "    def other(self, p):\n        shutil.rmtree(p)\n"
+        "D_ = D()\n"
+        "@tool\ndef t(a, p):\n    D_.run(a, p)\n"
+    )
+    by_name = {fn.name: fn for fn in ctx.functions}
+    assert ctx.in_scope(by_name["_do_delete"])
+    assert not ctx.in_scope(by_name["other"])
+
+
+def test_a_local_dispatch_table_is_followed():
+    ctx = ctx_of(
+        "import shutil\n"
+        "def _rm(p):\n    shutil.rmtree(p)\n"
+        "@tool\ndef t(a, p):\n    handlers = {'rm': _rm}\n    handlers[a](p)\n"
+    )
+    assert all(ctx.in_scope(fn) for fn in ctx.functions)
+
+
+@pytest.mark.parametrize("src", [
+    "def t():\n    return 1\nmcp.tool()(t)\n",
+    "def t():\n    return 1\nmcp.tool(name='x')(t)\n",
+    (
+        "def t():\n    return 1\navailable_functions = {'t': t}\n"
+        "def handle(m):\n    for c in m.tool_calls:\n        available_functions[c.function.name]()\n"
+    ),
+])
+def test_more_registration_shapes_are_recognized(src):
+    assert "t" in tools(src)
+
+
+def test_a_function_table_without_model_tool_calls_is_not_a_tool_table():
+    assert tools("def mse():\n    return 1\nloss_functions = {'mse': mse}\n") == set()
+
+
+# --- model-chosen values flowing into helpers -----------------------------
+
+def test_a_helper_parameter_filled_from_a_tool_argument_is_not_approval():
+    src = (
+        "import os\n"
+        "def _delete(p, confirm):\n    if confirm:\n        os.remove(p)\n"
+        "@tool\ndef t(p, confirm):\n    _delete(p, confirm)\n"
+    )
+    ctx = ctx_of(src)
+    from checkride.rules import oversight
+    sites, passed, findings = oversight.check(ctx)
+    assert (sites, passed) == (1, 0)
+    assert "model chooses" in findings[0].message
+
+
+def test_a_helper_parameter_filled_from_a_real_approval_still_gates():
+    src = (
+        "import os\n"
+        "def _delete(p, approved):\n    if approved:\n        os.remove(p)\n"
+        "@tool\ndef t(p):\n    _delete(p, request_approval(p))\n"
+    )
+    from checkride.rules import oversight
+    sites, passed, _ = oversight.check(ctx_of(src))
+    assert (sites, passed) == (1, 1)
+
+
+def test_a_closure_reading_a_tool_argument_is_not_approval():
+    src = (
+        "import os\n"
+        "@tool\ndef t(p, confirm):\n"
+        "    def go():\n        if confirm:\n            os.remove(p)\n"
+        "    go()\n"
+    )
+    from checkride.rules import oversight
+    sites, passed, _ = oversight.check(ctx_of(src))
+    assert (sites, passed) == (1, 0)

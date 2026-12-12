@@ -63,11 +63,17 @@ conn.execute(q)        # known-fp: human-oversight
 | `expect` | a real issue checkride reports | true positive |
 | `known-miss` | a real issue checkride does not report | false negative |
 | `known-fp` | something checkride reports that is not a real issue | false positive |
-| *(none)* | no issue, nothing reported | true negative |
+| `expect-clean` | a safe site checkride must not report | true negative, counted |
+| *(none)* | no issue, nothing reported | true negative, not counted |
+
+A corpus that labels its safe sites with `expect-clean` also gets a
+false-positive rate, FP / (FP + TN).
 
 Each scan unit (a file, or a directory for cross-file cases) also states
 the verdict a reviewer would give it: `# expect-verdict: FAIL_CRITICAL` or
-`NOT_CRITICAL`.
+`NOT_CRITICAL`. Append `, known-wrong` when checkride gives the other
+verdict today: the unit counts as a wrong verdict without failing the run,
+and getting it right fails the run until the marker is removed.
 
 The run fails whenever checkride reports something other than
 `expect` + `known-fp`. A fix that removes a false positive therefore has to
@@ -77,6 +83,30 @@ in as a quiet change in a percentage.
 Four rules are measured. Audit logging and rate limiting are presence checks
 ("is there a logging call?"), so a reviewer's label would only restate the
 rule's own definition; they are covered by the unit tests instead.
+
+## Adversarial corpus
+
+`benchmarks/adversarial/` holds cases written to break the human-oversight
+rule, each a safe or unsafe unit that isolates one property (see its
+README). CI runs it too:
+
+```console
+$ python benchmarks/run.py --corpus benchmarks/adversarial
+```
+
+| Rule | TP | FP | FN | Precision | Recall | TN | FP rate |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| human-oversight | 23 | 2 | 1 | 92.0% | 95.8% | 5 | 28.6% |
+
+Critical-verdict accuracy: 13/14 scan units (92.9%). When the corpus was
+first written, its first 20 unsafe sites scored 1 TP / 19 FN (5.0% recall)
+and 3/13 verdicts; the fixes since were written against these cases, so
+read the current numbers as "these patterns are now handled", not as
+accuracy on code nobody aimed at. Still missed: an object returned by a
+factory function (`get_ops().purge(p)`, in `xfile_factory`). Still falsely
+reported: deleting a path the tool itself just created (`safe_lookalikes`).
+The corpus aims at weaknesses, so it shows where the rule fails, not how
+often it fails on real servers.
 
 ## Where checkride is wrong today
 

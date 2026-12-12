@@ -29,9 +29,11 @@ inputs:
     description: >-
       Fail on an INCOMPLETE verdict: a file that could not be parsed, a
       disabled critical-gate rule, no recognized tool entry point, or a scan
-      that found zero applicable sites and therefore proved nothing.
+      that found zero applicable sites and therefore proved nothing. On by
+      default: a gate that passes when it could not look is no gate. Set
+      "false" to let an INCOMPLETE scan pass.
     required: false
-    default: "false"
+    default: "true"
   sarif-file:
     description: >-
       Write a SARIF 2.1.0 report here instead of human-readable output, for

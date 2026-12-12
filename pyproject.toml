@@ -90,7 +90,7 @@ line-length = 88
 # process_next) because they are only ever parsed by ast.parse, never
 # imported or executed. Linting them reports 33 F821s that are the point of
 # the files. Everything else, including the tests themselves, is linted.
-extend-exclude = ["tests/fixtures", "benchmarks/corpus"]
+extend-exclude = ["tests/fixtures", "benchmarks/corpus", "benchmarks/adversarial"]
 
 [tool.mypy]
 python_version = "3.11"

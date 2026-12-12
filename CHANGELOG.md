@@ -13,6 +13,61 @@ explicitly.
 
 ### Fixed (scores and verdicts can change)
 
+- **An MCP elicitation is approval only when its answer is read.** A bare
+  `await ctx.elicit(...)`, and a truthiness test of the result or its
+  `.action` (`if not result:`, `if await ctx.elicit(...):`, `if not (r :=
+  ...):`, `if r.action:`), used to gate the call after them. A project's own
+  helper named `elicit(...)` is not mistaken for the SDK call. The SDK returns a declined result
+  instead of raising, and the result is always truthy, so none of them
+  stopped anything. Check `result.action` (`!= "accept"`) instead.
+- **Calls that only send or record are not approval.** A bare
+  `send_confirmation_email(...)`, `log_approval_request(...)` or
+  `mark_approved(...)` used to count as a guard assumed to raise on denial.
+- **Stored state is not approval.** `if order.confirmed:` and `if
+  self.approved:` used to gate the call; an approval word on the last
+  attribute now counts only through an approval-related receiver
+  (`self.approvals.granted` still counts, and so does entering a gate held on
+  an object, `with self.approval_gate:`).
+- **The GitHub Action and the pre-commit hook fail an `INCOMPLETE` scan by
+  default** (`fail-on-incomplete: "true"`; hook args
+  `["--fail-on-incomplete"]`). A file that could not be parsed, or tools
+  checkride could not recognize, used to pass the gate with exit 0. Set
+  `fail-on-incomplete: "false"` to keep the old behavior. The hook's `.`
+  target moved into `entry`, so a project's own `args` can no longer drop
+  it.
+
+- **A tool argument stays the model's however it is passed on.** `approved =
+  str(confirm).lower() == "yes"`, `confirmed = req.confirm`, a helper
+  parameter filled from a tool argument (`_delete(path, confirm)` then `if
+  confirm:` inside it), and a tool argument read by a nested function used
+  to count as approval.
+- **Configuration is not approval however it is copied.** `approved =
+  settings.auto_approve`, `CONFIRMED = os.getenv("CONFIRM") == "1"` and
+  `os.environ[...]` used to count once assigned to an approval-named name.
+- **Method calls on objects are followed across files.** `OPS = Ops()` then
+  `OPS.wipe(p)`, `self.store = Store()` then `self.store.purge(p)`, an
+  object imported from another module, and methods inherited from a base
+  class in another file used to be invisible, so their sinks were not judged.
+- **Dynamic dispatch is followed.** `getattr(self, f"_do_{action}")()`
+  reaches the class's methods whose names fit, and a dispatch table defined
+  inside a function is followed like a module-level one.
+- **More tool registrations are recognized.** `mcp.tool()(fn)` and
+  `mcp.tool(name=...)(fn)`, and the OpenAI function-calling table
+  (`available_functions = {...}` in a file that reads `message.tool_calls`).
+  Repositories that registered tools only this way used to scan as
+  `INCOMPLETE` with no tools.
+
+These can turn a passing repository into `FAIL_CRITICAL` or `INCOMPLETE`.
+Scans do more work per function: about 15–25% slower on large packages
+(`pip`: 4.6 s to 5.9 s on the same machine).
+
+### Added
+
+- **An adversarial benchmark corpus** (`benchmarks/adversarial/`), run in
+  CI, with the cases checkride still gets wrong labelled `known-miss`.
+  `benchmarks/run.py` gains an `expect-clean` label for safe sites (giving a
+  false-positive rate) and an `, known-wrong` verdict marker.
+
 - **Missing code-execution sinks**: `runpy.run_path`, `runpy.run_module`,
   `cloudpickle.load` and `cloudpickle.loads` are now detected, including
   calls through imports, aliases and computed `getattr` on these modules.
