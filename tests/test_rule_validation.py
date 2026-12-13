@@ -416,3 +416,44 @@ def test_target_that_is_a_location_is_still_risky(key):
         "    return value\n"
     )
     assert (sites, passed) == (1, 0)
+
+
+HELPER = (
+    "import git\n"
+    "def git_diff(repo, target):\n"
+    "{guard}"
+    "    return repo.git.diff(target)\n"
+    "@server.call_tool()\n"
+    "async def call_tool(name, arguments):\n"
+    "    out = git_diff(repo, arguments['target'])\n"
+    "    return f\"{{arguments['target']}}: {{out}}\"\n"
+)
+
+
+@pytest.mark.parametrize("guard", [
+    "    if target.startswith('-'):\n        raise ValueError(target)\n",
+    "    repo.rev_parse(target)\n",
+])
+def test_validation_in_a_called_helper_counts(guard):
+    sites, passed, findings = run(HELPER.format(guard=guard), scope="tools")
+    assert (sites, passed, findings) == (2, 2, [])
+
+
+def test_unvalidating_helper_does_not_count():
+    sites, passed, _ = run(HELPER.format(guard=""), scope="tools")
+    assert (sites, passed) == (2, 0)
+
+
+def test_relative_to_in_a_helper_counts():
+    sites, passed, findings = run(
+        "import shutil\n"
+        "from pathlib import Path\n"
+        "def remove(p):\n"
+        "    Path(p).resolve().relative_to(ROOT)\n"
+        "    shutil.rmtree(p)\n"
+        "@mcp.tool()\n"
+        "def clean(path):\n"
+        "    remove(path)\n",
+        scope="tools",
+    )
+    assert (sites, passed, findings) == (1, 1, [])

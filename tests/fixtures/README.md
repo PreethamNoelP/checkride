@@ -6,7 +6,7 @@
 
 ## What these files are
 
-Two Python files that checkride's test suite and CI **parse** with
+The Python files that checkride's test suite and CI **parse** with
 `ast.parse`. Nothing here is ever imported, executed, or evaluated — by the
 tests, by CI, or by checkride itself, whose entire design forbids executing
 the code it reads.
@@ -14,6 +14,7 @@ the code it reads.
 | File | Must score | Purpose |
 |---|---|---|
 | `vulnerable_server.py` | exactly **0.0 / 100** over 127 sites, verdict `FAIL_CRITICAL` | Every rule must fire. Each tool is a shape some version of checkride, or an obvious implementation of it, scored as clean — including every approval bypass (check after the sink, model-supplied `confirm`, authorization, constants, lookalikes) and path traversal through an innocently named parameter. |
+| `mcp_server_git/<version>/server.py` | 2025.7.1 and 2025.11.25 `FAIL_CRITICAL` with `git_diff`/`git_checkout` (and `git_init` in 2025.7.1) ungated; 2025.12.18 no input-validation findings | Real upstream code (MIT, notice in each file) for CVE-2025-68143/68144/68145, before and after the fix. |
 | `clean_server.py` | exactly **100.0 / 100** over 48 sites, zero findings | The false-positive canary: approval through MCP elicitation, helpers gated and protected at their call sites, input models, low-level dispatch. Legitimate governance patterns must never be flagged. |
 
 Both numbers are asserted in `tests/test_integration.py` and gated in CI, so

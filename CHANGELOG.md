@@ -11,6 +11,20 @@ explicitly.
 
 ## [Unreleased]
 
+### Fixed (scores and verdicts can change)
+
+- **GitPython sinks** (CVE-2025-68143, CVE-2025-68144 in `mcp-server-git`):
+  `git.Repo.init`, `git.Repo.clone_from`, `checkout(...)` on a git command
+  object, and, with a positional argument that is not fixed, any command on
+  a git command object (`repo.git`, `git.Git(p)`, `g = repo.git`) and
+  `fetch`/`pull`/`push` on a Remote are now shell-exec sinks. Servers
+  that wrap git through GitPython can receive new critical findings.
+- **Validation inside a called helper counts.** A same-file helper that
+  checks its parameter before its sink (`startswith("-")` reject,
+  `rev_parse`, `relative_to`) validates the value passed to it, and a
+  validated `arguments` key stays validated for later reads in that tool.
+  This removes input-validation findings on fixed code.
+
 ## [0.7.0] — 2026-12-12
 
 ### Fixed (scores and verdicts can change)

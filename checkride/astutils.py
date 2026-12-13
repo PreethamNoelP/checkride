@@ -68,6 +68,12 @@ SENSITIVE_EXACT: dict[str, str] = {
     # use than the blocking API.
     "asyncio.create_subprocess_shell": "shell exec",
     "asyncio.create_subprocess_exec": "shell exec",
+    # GitPython runs the git CLI; Repo.init creates a repository wherever
+    # it is pointed (CVE-2025-68143).
+    "git.Repo.init": "shell exec",
+    # clone_from runs `git clone` on a model-chosen URL (`ext::` transports
+    # run commands, CVE-2022-24439) into a model-chosen path.
+    "git.Repo.clone_from": "shell exec",
     # dynamic code execution
     "eval": "code exec",
     "exec": "code exec",
@@ -335,6 +341,86 @@ def _receiver_tokens(func: ast.Attribute) -> set[str]:
     return word_tokens(name) if name else set()
 
 
+def _is_fixed_git_arg(node: ast.expr) -> bool:
+    """A constant, or an f-string that starts with its own option
+    (`f"--unified={n}"`): the value cannot become a new option."""
+    if isinstance(node, ast.Constant):
+        return True
+    return (
+        isinstance(node, ast.JoinedStr)
+        and bool(node.values)
+        and isinstance(node.values[0], ast.Constant)
+        and str(node.values[0].value).startswith("-")
+    )
+
+
+GIT_CMD_CLASSES = frozenset({"git.Git", "git.cmd.Git"})
+GIT_REMOTE_METHODS = frozenset({"fetch", "pull", "push"})
+
+
+def _git_kind(node: ast.expr, aliases: dict[str, str] | None, handles: dict[str, str]) -> str | None:
+    """"git" for a GitPython command object (`repo.git`, `git.Git(p)`),
+    "remote" for a Remote (`repo.remote()`, `repo.remotes.origin`), or a
+    name bound to either (see build_git_handles)."""
+    if isinstance(node, ast.Name):
+        return handles.get(node.id)
+    if isinstance(node, ast.Attribute) and node.attr == "git":
+        return "git"
+    if isinstance(node, ast.Call):
+        if call_name(node, aliases) in GIT_CMD_CLASSES:
+            return "git"
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "remote":
+            return "remote"
+    if (
+        isinstance(node, (ast.Attribute, ast.Subscript))
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "remotes"
+    ):
+        return "remote"
+    return None
+
+
+def build_git_handles(nodes: Iterable[ast.AST], aliases: dict[str, str] | None = None) -> dict[str, str]:
+    """Names bound only to a GitPython command object or Remote:
+    `g = repo.git`, `origin = repo.remote()`.
+
+    shortcut: plain-name assignments only, not `self.g = repo.git`; extend to
+    attributes if that shape shows up in a real server."""
+    handles: dict[str, str] = {}
+    poisoned: set[str] = set()
+    for node in nodes:
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)):
+            continue
+        name = node.targets[0].id
+        kind = _git_kind(node.value, aliases, {})
+        if kind is None or handles.get(name, kind) != kind:
+            poisoned.add(name)
+        else:
+            handles[name] = kind
+    return {k: v for k, v in handles.items() if k not in poisoned}
+
+
+def _git_label(
+    call: ast.Call, aliases: dict[str, str] | None, handles: dict[str, str]
+) -> str | None:
+    """GitPython running the git CLI: `repo.git.<cmd>(...)`, `git.Git(p).<cmd>(...)`
+    and `Remote.fetch/pull/push(...)`. A positional argument the code did not
+    fix can be read as an option (`--output=/path`, CVE-2025-68144); checkout
+    rewrites the working tree whatever its argument."""
+    func = call.func
+    if not isinstance(func, ast.Attribute):
+        return None
+    kind = _git_kind(func.value, aliases, handles)
+    if kind is None or (kind == "remote" and func.attr not in GIT_REMOTE_METHODS):
+        return None
+    if (kind == "git" and func.attr == "checkout") or not all(
+        _is_fixed_git_arg(a) for a in call.args
+    ):
+        return "shell exec"
+    return None
+
+
 def _contextual_label(call: ast.Call, constants: dict[str, str]) -> str | None:
     """Sinks a name alone cannot identify: dynamic SQL on a DB handle, and
     HTTP writes aimed at a payment API."""
@@ -456,6 +542,7 @@ def sensitive_label(
     aliases: dict[str, str] | None = None,
     constants: dict[str, str] | None = None,
     tables: dict[str, str] | None = None,
+    git_handles: dict[str, str] | None = None,
 ) -> str | None:
     """Action label ("file delete", "shell exec", ...) if this call looks
     sensitive, else None. Exact table first, then the suffix table, then the
@@ -476,6 +563,8 @@ def sensitive_label(
         # The suffix table is receiver-agnostic by construction, so it still
         # applies; the exact table requires a known module chain.
         label = SENSITIVE_SUFFIX.get(call.func.attr)
+    if label is None:
+        label = _git_label(call, aliases, git_handles or {})
     if label is None:
         label = _contextual_label(call, constants or {})
     if label is None:
@@ -835,10 +924,11 @@ class FileContext:
         aliases = self.import_aliases
         constants = self.string_constants
         tables = self.sink_tables
+        handles = build_git_handles(self.all_nodes, aliases)
         return [
             (call, label)
             for call in self._defs_and_calls[1]
-            if (label := sensitive_label(call, aliases, constants, tables)) is not None
+            if (label := sensitive_label(call, aliases, constants, tables, handles)) is not None
             and not self._deletes_fixed_name(call, label)
         ]
 
