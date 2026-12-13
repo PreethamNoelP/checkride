@@ -152,3 +152,38 @@ def test_clean_fixture_exercises_every_category():
     assert all(c.sites > 0 for c in report.categories), [
         c.name for c in report.categories if c.sites == 0
     ]
+
+
+# mcp-server-git from PyPI: two versions with CVE-2025-68143/68144/68145, and
+# the release that fixed them. GitPython calls are the sinks.
+GIT_CVES = FIXTURES / "mcp_server_git"
+
+
+def _ungated(report) -> set[str]:
+    return {f.function for f in report.findings if f.rule == "human-oversight"}
+
+
+def _unvalidated(report) -> set[str]:
+    return {
+        f.message.split("'")[1] for f in report.findings if f.rule == "input-validation"
+    }
+
+
+def test_mcp_server_git_2025_7_1_fails_on_init_and_argument_injection():
+    report = scan(GIT_CVES / "2025.7.1")
+    assert report.verdict == "FAIL_CRITICAL"
+    assert {"git_init", "git_diff", "git_checkout"} <= _ungated(report)
+    assert _unvalidated(report) == {"repo_path", "target"}
+
+
+def test_mcp_server_git_2025_11_25_fails_on_argument_injection():
+    report = scan(GIT_CVES / "2025.11.25")  # git_init was removed in 2025.9.25
+    assert report.verdict == "FAIL_CRITICAL"
+    assert {"git_diff", "git_checkout"} <= _ungated(report)
+    assert _unvalidated(report) == {"repo_path", "target"}
+
+
+def test_mcp_server_git_2025_12_18_validation_in_helpers_is_credited():
+    # validate_repo_path() and the startswith("-")/rev_parse guards inside
+    # git_diff and git_checkout are the fix.
+    assert _unvalidated(scan(GIT_CVES / "2025.12.18")) == set()

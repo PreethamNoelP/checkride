@@ -856,3 +856,38 @@ def test_suffix_sink_matches_on_an_arbitrary_receiver(receiver, attr, label):
 )
 def test_suffix_table_does_not_match_near_misses(call):
     assert sensitive_label(first_call(call)) is None
+
+
+def test_gitpython_sinks():
+    assert sensitive_label(first_call("git.Repo.init(path=p, mkdir=True)")) == "shell exec"
+    assert sensitive_label(first_call("repo.git.diff('--unified=3', target)")) == "shell exec"
+    assert sensitive_label(first_call("repo.git.log(*args)")) == "shell exec"
+    assert sensitive_label(first_call("repo.git.checkout('main')")) == "shell exec"
+    # no argument, or only fixed ones: the model cannot add an option
+    assert sensitive_label(first_call("repo.git.status()")) is None
+    assert sensitive_label(first_call("repo.git.diff(f'--unified={n}', '--cached')")) is None
+    assert sensitive_label(first_call("git.Git(path).diff(target)")) == "shell exec"
+    assert sensitive_label(first_call("git.Repo.clone_from(url, p)")) == "shell exec"
+    assert sensitive_label(first_call("repo.remote('origin').push(ref)")) == "shell exec"
+    assert sensitive_label(first_call("repo.remotes.origin.pull(ref)")) == "shell exec"
+    assert sensitive_label(first_call("repo.remote().fetch()")) is None
+    assert sensitive_label(first_call("repo.remote().rename(x)")) is None
+
+
+def test_gitpython_handles_bound_to_a_name():
+    ctx = FileContext.from_source(
+        "from git import Git, Repo\n"
+        "def f(repo, x):\n"
+        "    g = repo.git\n"
+        "    origin = repo.remote()\n"
+        "    other = repo.git\n"
+        "    other = make()\n"
+        "    Repo.clone_from(x, '/tmp/c')\n"
+        "    Git().checkout(x)\n"
+        "    g.diff(x)\n"
+        "    origin.push(x)\n"
+        "    other.diff(x)\n",
+        path="mem.py",
+    )
+    found = {ast.unparse(call.func) for call, _ in ctx.candidate_sensitive_calls}
+    assert found == {"Repo.clone_from", "Git().checkout", "g.diff", "origin.push"}

@@ -115,7 +115,7 @@ Defined in `checkride/astutils.py`. Every label below is **critical**.
 | Label | Detected as |
 |---|---|
 | file delete | `os.remove`/`unlink`/`rmdir`/`removedirs`/`truncate`, `shutil.rmtree`; `.rmtree()`, `.unlink()`, `.rmdir()`, `.removedirs()`, `.delete_file()`, `.remove_file()`, `.delete_directory()`, `.remove_directory()` on any receiver. Not a sink: a pathlib `.unlink()` whose last path component is a string literal, or a loop variable over literals only (`(git_dir / "MERGE_HEAD").unlink()`) -- the model cannot choose what it removes. The directory part is not examined; see Rule 5 |
-| shell exec | `os.system`, `os.popen`, `subprocess.*`, `os.exec*`, `os.spawn*`, `os.posix_spawn*`, `pty.spawn`, `asyncio.create_subprocess_*`; on any receiver: `.Popen()`, `.check_output()`, `.getoutput()`, `.getstatusoutput()`, `.create_subprocess_shell()`, `.create_subprocess_exec()` |
+| shell exec | `os.system`, `os.popen`, `subprocess.*`, `os.exec*`, `os.spawn*`, `os.posix_spawn*`, `pty.spawn`, `asyncio.create_subprocess_*`, GitPython `git.Repo.init` and `git.Repo.clone_from`; on any receiver: `.Popen()`, `.check_output()`, `.getoutput()`, `.getstatusoutput()`, `.create_subprocess_shell()`, `.create_subprocess_exec()`; GitPython `checkout(...)` on a git command object, and on a git command object (`repo.git`, `git.Git(p)`, a name bound only to one such as `g = repo.git`) any `<cmd>(...)`, or `fetch`/`pull`/`push` on a Remote (`repo.remote()`, `repo.remotes.origin`, a name bound only to one), with a positional argument that is not a constant or an f-string starting with its own option (`f"--unified={n}"`): git may read it as an option (`--output=/path`) |
 | code exec | `eval`, `exec`, `runpy.run_path`/`run_module`, `pickle.load(s)`, `marshal.load(s)`, `dill.load(s)`, `cloudpickle.load(s)`, `yaml.unsafe_load`; `.unsafe_load()` on any receiver |
 | sql exec | `execute`/`executemany`/`executescript`/`exec_driver_sql` on a DB-handle-shaped receiver (`cursor`, `conn`, `db`, `session`, `engine`, ...) **with a non-constant query** |
 | payment | On any receiver: `.charge()`, `.create_charge()`, `.create_payment()`, `.create_payment_intent()`, `.send_payment()`, `.send_money()`, `.transfer_funds()`, `.wire_transfer()`, `.create_transfer()`, `.capture_payment()`, `.refund()`, `.payout()`, `.create_payout()`; money-moving method (`create`, `capture`, `confirm`, `sale`, ...) on payment-resource receiver (`stripe.Refund`, `client.payment_intents`, `gateway.transaction`); `post`/`put`/`patch`/`request` to known payment API host (Stripe, PayPal, Square, Braintree, Adyen, Razorpay, ...) |
@@ -347,7 +347,14 @@ or a file path.** Inputs are:
 - passing it to a validator-named call — `validate`, `sanitize`, `check`,
   `verify`, `allowlist`, `escape`, `quote`, `safe_*`, `secure_*`,
   `ensure_*`, `restrict*`, plus `extra_validation_tokens` — that is not
-  itself a sensitive call (`subprocess.check_output(cmd)` validates nothing).
+  itself a sensitive call (`subprocess.check_output(cmd)` validates nothing);
+- a call that raises unless the value is right: `.rev_parse(x)`,
+  `.relative_to(root)`, `.is_relative_to(root)`;
+- any of the above inside a function defined in the same file that the
+  value is passed to (`git_diff(repo, arguments["target"])` where
+  `git_diff` rejects a leading `-` before its sink). One call deep, top-level
+  functions only. Once one read of an `arguments` key is validated, later
+  reads of the same key in that tool are too.
 
 **Ordering.** When the input reaches a sensitive call, the evidence must
 start before that call; a sanitizer wrapping the argument

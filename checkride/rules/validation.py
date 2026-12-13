@@ -131,10 +131,17 @@ def _is_risky(name: str, risky: frozenset[str]) -> bool:
     return bool(hits) or name.lower() in risky
 
 
+# Calls that raise unless the value is what it should be: a real git ref
+# (GitPython `repo.rev_parse`), a path inside a root (`p.relative_to(root)`).
+_CHECKING_METHODS = frozenset({"rev_parse", "relative_to", "is_relative_to"})
+
+
 def _is_validator_call(call: ast.Call, ctx: FileContext, tokens: frozenset[str]) -> bool:
     if ctx.is_sensitive(call):
         return False
     name = call_name(call, ctx.import_aliases)
+    if isinstance(call.func, ast.Attribute) and call.func.attr in _CHECKING_METHODS:
+        return True
     return name is not None and bool(name_tokens(name) & tokens)
 
 
@@ -432,6 +439,44 @@ def _argument_reads(
         yield key, node.lineno, node.col_offset, local, node
 
 
+def _validated_by_helper(
+    fn: FunctionNode, ctx: FileContext, tokens: frozenset[str], value: "str | ast.AST"
+) -> bool:
+    """`git_diff(repo, arguments["target"])` where `git_diff`, defined in
+    this file, checks its `target` before its own sensitive calls. `value`
+    is a local name, or the expression passed as the argument.
+
+    shortcut: same-file, top-level helpers one call deep; follow the call
+    graph if a validating helper in another module shows up as a finding."""
+    helpers = {
+        f.name: f for f in ctx.direct_defs(ctx.tree)
+        if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for call in ctx.scope_nodes(fn):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
+            continue
+        helper = helpers.get(call.func.id)
+        if helper is None or helper is fn:
+            continue
+        params = [a.arg for a in (*helper.args.posonlyargs, *helper.args.args)]
+        slots = [*zip(params, call.args), *((kw.arg, kw.value) for kw in call.keywords)]
+        for param, arg in slots:
+            while (  # see through str(x) / Path(x)
+                isinstance(arg, ast.Call) and len(arg.args) == 1
+                and call_name(arg, ctx.import_aliases) in _CONVERSION_CALLS
+            ):
+                arg = arg.args[0]
+            passed = arg is value if isinstance(value, ast.AST) else (
+                isinstance(arg, ast.Name) and arg.id == value
+            )
+            if param is not None and passed and _is_validated(
+                param, _evidence(helper, ctx, tokens),
+                _first_raw_use(helper, ctx, tokens), _derived_names(helper, ctx),
+            ):
+                return True
+    return False
+
+
 def _inside_validation(node: ast.AST, fn: FunctionNode, ctx: FileContext, tokens: frozenset[str]) -> bool:
     child, parent = node, ctx.parents.get(node)
     while parent is not None and parent is not fn:
@@ -561,6 +606,9 @@ def check(ctx: FileContext) -> tuple[int, int, list[Finding]]:
                 sites += 1
                 if _annotation_is_constrained(arg.annotation, classes) or _is_validated(
                     arg.arg, evidence, first_use, derived
+                ) or (
+                    arg.arg not in first_use
+                    and _validated_by_helper(fn, ctx, tokens, arg.arg)
                 ):
                     passed += 1
                 elif by_name:
@@ -588,13 +636,20 @@ def check(ctx: FileContext) -> tuple[int, int, list[Finding]]:
                            f"field '{field_name}' of input model '{model.name}' "
                            f"(taken by tool '{fn.name}') has no validation")
 
-        for key, line, col, local, node in _argument_reads(fn, risky, ctx):
+        # A key validated at one read stays validated for the reads after it.
+        checked: set[str] = set()
+        reads = sorted(_argument_reads(fn, risky, ctx), key=lambda r: (r[1], r[2]))
+        for key, line, col, local, node in reads:
             sites += 1
-            ok = (
+            ok = key in checked or (
                 _is_validated(local, evidence, first_use, derived) if local is not None
                 else _inside_validation(node, fn, ctx, tokens)
+            ) or (
+                (local is None or local not in first_use)
+                and _validated_by_helper(fn, ctx, tokens, local or node)
             )
             if ok:
+                checked.add(key)
                 passed += 1
             else:
                 report(line, col, fn,
